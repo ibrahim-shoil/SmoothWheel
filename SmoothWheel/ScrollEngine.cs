@@ -142,28 +142,97 @@ internal sealed class ScrollEngine : IDisposable
         }
     }
 
+    private Config _currentConfig = new();
+
     /// <summary>Push live-tunable settings from the config without restarting the hook.</summary>
     public void ApplySettings(Config config)
     {
         lock (_settingsLock)
         {
-            // Map the user-facing "duration" onto a friction time constant.
-            // Velocity decays as v(t) = v0 * exp(-t/T), so a larger duration means
-            // a gentler friction and a longer glide.
-            _timeConstantMs = Math.Max(40.0, config.SmoothnessDurationMs);
-            _frictionPerMs = Math.Exp(-1.0 / _timeConstantMs);
-            _speedFactor = Math.Clamp(config.SpeedFactor, 0.25, 5.0);
-            // Velocity ceiling in delta/ms: MaxVelocity is in "notches' worth" units,
-            // so multiply by the per-notch impulse magnitude (delta/T * speedFactor).
-            // e.g. default MaxVel=3, T=100, speed=1.5 -> ceiling 3 * (120/100 * 1.5) = 5.4.
-            // Clamped to a sane upper bound so aggressive menu tuning (T=60, speed=3,
-            // maxVel=8) can't push velocity so high that one emit interval accumulates
-            // multiple notches. The per-emit delta cap is a second line of defense.
-            double perNotch = (NativeMethods.WheelDelta / _timeConstantMs) * _speedFactor;
-            double rawCeiling = Math.Max(perNotch, config.MaxVelocity * perNotch);
-            _maxVel = Math.Min(rawCeiling, 15.0); // 15 delta/ms = at most ~1 notch per 8ms emit
-            _microSize = Math.Max(1, NativeMethods.WheelDelta / config.Precision);
-            _invert = config.InvertDirection;
+            _currentConfig = config;
+            ResetGlobalSettingsLocked();
+        }
+    }
+
+    private void ResetGlobalSettings()
+    {
+        lock (_settingsLock)
+        {
+            ResetGlobalSettingsLocked();
+        }
+    }
+
+    private void ResetGlobalSettingsLocked()
+    {
+        ComputeTunables(_currentConfig.SmoothnessDurationMs, _currentConfig.SpeedFactor,
+            _currentConfig.MaxVelocity, _currentConfig.Precision, _currentConfig.InvertDirection);
+    }
+
+    private void ApplyProfileOverrides(AppProfile p)
+    {
+        lock (_settingsLock)
+        {
+            int duration = p.OverrideDuration ? p.DurationMs : _currentConfig.SmoothnessDurationMs;
+            double speed = p.OverrideSpeed ? p.SpeedFactor : _currentConfig.SpeedFactor;
+            double maxVel = p.OverrideMaxVel ? p.MaxVelocity : _currentConfig.MaxVelocity;
+            int precision = p.OverridePrecision ? p.Precision : _currentConfig.Precision;
+            bool invert = p.OverrideInvert ? p.InvertDirection : _currentConfig.InvertDirection;
+
+            ComputeTunables(duration, speed, maxVel, precision, invert);
+        }
+    }
+
+    private void ComputeTunables(int durationMs, double speedFactor, double maxVelSetting, int precision, bool invert)
+    {
+        _timeConstantMs = Math.Max(40.0, durationMs);
+        _frictionPerMs = Math.Exp(-1.0 / _timeConstantMs);
+        _speedFactor = Math.Clamp(speedFactor, 0.25, 5.0);
+
+        double perNotch = (NativeMethods.WheelDelta / _timeConstantMs) * _speedFactor;
+        double rawCeiling = Math.Max(perNotch, maxVelSetting * perNotch);
+        _maxVel = Math.Min(rawCeiling, 15.0);
+        _microSize = Math.Max(1, NativeMethods.WheelDelta / precision);
+        _invert = invert;
+    }
+
+    private AppProfile? FindMatchingProfile(string procName)
+    {
+        if (string.IsNullOrEmpty(procName)) return null;
+        lock (_settingsLock)
+        {
+            foreach (var p in _currentConfig.Profiles)
+            {
+                if (!p.Enabled) continue;
+                if (p.Match == MatchMode.Equals)
+                {
+                    if (procName.Equals(p.ProcessName, StringComparison.OrdinalIgnoreCase) ||
+                        procName.Equals(p.ProcessName + ".exe", StringComparison.OrdinalIgnoreCase))
+                        return p;
+                }
+                else if (p.Match == MatchMode.Contains)
+                {
+                    if (procName.Contains(p.ProcessName, StringComparison.OrdinalIgnoreCase))
+                        return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static string GetForegroundProcessName()
+    {
+        try
+        {
+            IntPtr hwnd = NativeMethods.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return "";
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) return "";
+            var proc = Process.GetProcessById((int)pid);
+            return proc.ProcessName;
+        }
+        catch
+        {
+            return "";
         }
     }
 
@@ -202,24 +271,29 @@ internal sealed class ScrollEngine : IDisposable
             {
                 var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
 
-                // Pass through our own injected micro-scrolls unmodified so we don't
-                // re-intercept them (which would cause an infinite loop).
                 if (info.dwExtraInfo != NativeMethods.InjectedMarker)
                 {
-                    // mouseData: high word = wheel delta (signed).
+                    string procName = GetForegroundProcessName();
+                    var profile = FindMatchingProfile(procName);
+                    if (profile != null && profile.Enabled)
+                    {
+                        if (profile.DisableSmoothing)
+                        {
+                            return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+                        }
+                        ApplyProfileOverrides(profile);
+                    }
+                    else
+                    {
+                        ResetGlobalSettings();
+                    }
+
                     int delta = (short)(info.mouseData >> 16);
                     var axis = (msg == NativeMethods.WmMouseWheel) ? Axis.Vertical : Axis.Horizontal;
                     string app = GetForegroundAppLabel();
                     _queue.Enqueue(new WheelInput(axis, delta, app));
                     DebugLog.Log($"NOTCH  axis={axis} delta={delta} app={app}");
-                    // Wake the animation thread instantly. When idle it's blocked on
-                    // this signal rather than sleeping blind, so the first notch after
-                    // a pause (e.g. right after switching apps/tabs) starts moving with
-                    // no wakeup latency.
                     _wakeSignal.Set();
-
-                    // Returning a non-zero value (without calling CallNextHookEx) tells
-                    // the OS to drop the default behavior — i.e. suppress the notch jump.
                     return new IntPtr(1);
                 }
             }

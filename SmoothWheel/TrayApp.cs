@@ -32,6 +32,7 @@ internal sealed class TrayApp : IDisposable
     private readonly ToolStripMenuItem _enableItem;
     private readonly ToolStripMenuItem _invertItem;
     private readonly ToolStripMenuItem _autostartItem;
+    private PerAppProfilesForm? _perAppDialog;
 
     public TrayApp(Config config)
     {
@@ -44,7 +45,10 @@ internal sealed class TrayApp : IDisposable
             Text = "SmoothWheel"
         };
 
-        _menu = new ContextMenuStrip();
+        _menu = new ContextMenuStrip
+        {
+            Renderer = new DarkMenuRenderer()
+        };
 
         _enableItem = new ToolStripMenuItem("Enable smooth scrolling", null, OnToggleEnable);
         _menu.Items.Add(_enableItem);
@@ -83,16 +87,14 @@ internal sealed class TrayApp : IDisposable
         }
         _menu.Items.Add(maxVel);
 
+        var perAppItem = new ToolStripMenuItem("Custom Profiles...", null, OnOpenPerAppRules);
+        _menu.Items.Add(perAppItem);
+
         _invertItem = new ToolStripMenuItem("Invert direction", null, OnToggleInvert);
         _menu.Items.Add(_invertItem);
 
         _autostartItem = new ToolStripMenuItem("Start with Windows", null, OnToggleAutostart);
         _menu.Items.Add(_autostartItem);
-
-        var debugItem = new ToolStripMenuItem("Debug logging (writes debug.log)", null, OnToggleDebug);
-        _menu.Items.Add(debugItem);
-        var openLogItem = new ToolStripMenuItem("Open debug.log folder", null, (_, _) => OpenLogFolder());
-        _menu.Items.Add(openLogItem);
 
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Exit", null, (_, _) => Exit());
@@ -131,6 +133,23 @@ internal sealed class TrayApp : IDisposable
         catch { /* best-effort */ }
         _config.Save();
         UpdateChecks();
+    }
+
+    private void OnOpenPerAppRules(object? s, EventArgs e)
+    {
+        DebugLog.AlwaysLog("Tray menu clicked: Per-app rules.");
+        if (_perAppDialog != null)
+        {
+            DebugLog.AlwaysLog("Per-app dialog already open, activating.");
+            _perAppDialog.Activate();
+            return;
+        }
+        _perAppDialog = new PerAppProfilesForm(_config);
+        var res = _perAppDialog.ShowDialog();
+        DebugLog.AlwaysLog($"Per-app dialog closed with result: {res}.");
+        _perAppDialog.Dispose();
+        _perAppDialog = null;
+        _engine.ApplySettings(_config);
     }
 
     private void OnToggleDebug(object? s, EventArgs e)
@@ -221,7 +240,6 @@ internal sealed class TrayApp : IDisposable
         // Start-with-Windows reflects registry truth, not just the config flag.
         try { _autostartItem.Checked = Autostart.IsEnabled(); }
         catch { _autostartItem.Checked = _config.StartWithWindows; }
-        ((ToolStripMenuItem)_menu.Items[7]).Checked = DebugLog.Enabled;
 
         // Refresh radio-item checks for duration / precision / speed / maxVel submenus.
         foreach (ToolStripMenuItem sub in ((ToolStripMenuItem)_menu.Items[1]).DropDownItems)
@@ -268,7 +286,7 @@ internal sealed class TrayApp : IDisposable
     }
 
     /// <summary>Generate a simple distinct icon at runtime so no .ico asset is required.</summary>
-    private static Icon BuildIcon()
+    public static Icon BuildIcon()
     {
         using var bmp = new Bitmap(32, 32);
         using var g = Graphics.FromImage(bmp);

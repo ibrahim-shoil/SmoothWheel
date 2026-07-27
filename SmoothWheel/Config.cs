@@ -19,6 +19,63 @@ using System.Text.Json.Serialization;
 
 namespace SmoothWheel;
 
+public enum MatchMode
+{
+    Equals,
+    Contains
+}
+
+public sealed class AppProfile
+{
+    public string ProcessName { get; set; } = "";
+    public MatchMode Match { get; set; } = MatchMode.Equals;
+    public bool Enabled { get; set; } = true;
+    public bool DisableSmoothing { get; set; } = true;
+
+    // Overrides
+    public bool OverrideDuration { get; set; }
+    public int DurationMs { get; set; } = 100;
+
+    public bool OverrideSpeed { get; set; }
+    public double SpeedFactor { get; set; } = 1.5;
+
+    public bool OverrideMaxVel { get; set; }
+    public double MaxVelocity { get; set; } = 3.0;
+
+    public bool OverridePrecision { get; set; }
+    public int Precision { get; set; } = 12;
+
+    public bool OverrideInvert { get; set; }
+    public bool InvertDirection { get; set; } = true;
+
+    public AppProfile Clone()
+    {
+        return new AppProfile
+        {
+            ProcessName = ProcessName,
+            Match = Match,
+            Enabled = Enabled,
+            DisableSmoothing = DisableSmoothing,
+            OverrideDuration = OverrideDuration,
+            DurationMs = DurationMs,
+            OverrideSpeed = OverrideSpeed,
+            SpeedFactor = SpeedFactor,
+            OverrideMaxVel = OverrideMaxVel,
+            MaxVelocity = MaxVelocity,
+            OverridePrecision = OverridePrecision,
+            Precision = Precision,
+            OverrideInvert = OverrideInvert,
+            InvertDirection = InvertDirection
+        };
+    }
+
+    public string GetBehaviorSummary()
+    {
+        if (DisableSmoothing) return "Disable";
+        return "Custom tuning";
+    }
+}
+
 /// <summary>
 /// Persisted user settings. Stored as JSON in
 /// <c>%AppData%\SmoothWheel\config.json</c> so they survive restarts.
@@ -26,6 +83,7 @@ namespace SmoothWheel;
 public sealed class Config
 {
     public bool Enabled { get; set; } = true;
+    public List<AppProfile> Profiles { get; set; } = new();
 
     /// <summary>Time constant of the inertial glide, in milliseconds. Smaller = snappier stop; larger = lazier coast.</summary>
     public int SmoothnessDurationMs { get; set; } = 100;

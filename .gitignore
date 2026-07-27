@@ -5,6 +5,10 @@ obj/
 [Ll]og/
 [Ll]ogs/
 
+## Runtime log (DebugLog writes here)
+run.log
+SmoothWheel/run.log
+
 ## IDE / editor cruft
 .vs/
 .vscode/
