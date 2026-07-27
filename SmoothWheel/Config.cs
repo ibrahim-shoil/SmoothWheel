@@ -74,6 +74,31 @@ public sealed class AppProfile
         if (DisableSmoothing) return "Disable";
         return "Custom tuning";
     }
+
+    /// <summary>
+    /// Clamp overridden values into the same bounds as global settings, and normalize
+    /// the process name so a pasted full path or "foo.exe" becomes "foo" — the form
+    /// the matcher uses. Prevents hand-edited extreme values from breaking scrolling.
+    /// </summary>
+    public void Clamp()
+    {
+        ProcessName = NormalizeProcessName(ProcessName);
+        DurationMs = Math.Clamp(DurationMs, 40, 1000);
+        Precision = Math.Clamp(Precision, 2, 64);
+        SpeedFactor = Math.Clamp(SpeedFactor, 0.25, 5.0);
+    }
+
+    /// <summary>
+    /// Reduce whatever was typed/pasted into the bare process name we match against:
+    /// "C:\Program Files\Adobe\AfterFX.exe" or "AfterFX.exe" → "AfterFX". Empty stays
+    /// empty so required-field validation still fires.
+    /// </summary>
+    public static string NormalizeProcessName(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string name = Path.GetFileNameWithoutExtension(raw.Trim());
+        return name ?? "";
+    }
 }
 
 /// <summary>
@@ -142,7 +167,15 @@ public sealed class Config
                 var cfg = JsonSerializer.Deserialize<Config>(json, JsonOptions);
                 if (cfg != null)
                 {
+                    // Snapshot profile names BEFORE clamping so we can detect whether
+                    // normalization fixed anything (e.g. a full path saved by an older
+                    // build). Only re-save if it did, to avoid needless writes.
+                    var before = cfg.Profiles.Select(p => p.ProcessName).ToList();
                     cfg.Clamp();
+                    bool changed = cfg.Profiles
+                        .Zip(before)
+                        .Any(pair => !string.Equals(pair.First.ProcessName, pair.Second, StringComparison.Ordinal));
+                    if (changed) cfg.Save();
                     return cfg;
                 }
             }
@@ -175,5 +208,7 @@ public sealed class Config
     {
         SmoothnessDurationMs = Math.Clamp(SmoothnessDurationMs, 40, 1000);
         Precision = Math.Clamp(Precision, 2, 64);
+        // Clamp each profile's overrides + normalize its process name.
+        foreach (var p in Profiles ?? new()) p.Clamp();
     }
 }

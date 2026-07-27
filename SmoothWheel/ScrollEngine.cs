@@ -131,6 +131,9 @@ internal sealed class ScrollEngine : IDisposable
         // Wake the animation thread immediately if it's blocked on the idle wait,
         // so it notices _animRunning == false without waiting for the 1s timeout.
         _wakeSignal.Set();
+        // Wait for the animator to actually exit before Dispose touches _wakeSignal,
+        // otherwise the thread can call WaitOne() on an already-disposed AutoResetEvent.
+        _animThread?.Join(500);
         IsRunning = false;
 
         // Restore the default timer resolution so we're not keeping the whole system
@@ -219,48 +222,51 @@ internal sealed class ScrollEngine : IDisposable
         return null;
     }
 
-    private static string GetForegroundProcessName()
+    /// <summary>
+    /// Resolve the foreground window's owning process in one pass: both the bare
+    /// process name (for profile matching) and a "name(pid)" label (for the debug
+    /// log) from a single GetForegroundWindow + GetWindowThreadProcessId +
+    /// Process.GetProcessById round-trip. Safe to call from the hook proc.
+    /// </summary>
+    private static void GetForegroundApp(out string procName, out string label)
     {
         try
         {
             IntPtr hwnd = NativeMethods.GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return "";
+            if (hwnd == IntPtr.Zero) { procName = ""; label = "<no-fg>"; return; }
             NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0) return "";
+            if (pid == 0) { procName = ""; label = "<no-pid>"; return; }
             var proc = Process.GetProcessById((int)pid);
-            return proc.ProcessName;
+            procName = proc.ProcessName;
+            label = $"{proc.ProcessName}({pid})";
         }
         catch
         {
-            return "";
+            procName = "";
+            label = "<unknown>";
         }
+    }
+
+    /// <summary>
+    /// Just the foreground window's owning PID — the cheap form the animation loop
+    /// polls every frame to detect app switches. No Process lookup, so this is much
+    /// lighter than GetForegroundApp and safe to call at 200 Hz.
+    /// </summary>
+    private static uint GetForegroundPid()
+    {
+        try
+        {
+            IntPtr hwnd = NativeMethods.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return 0;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            return pid;
+        }
+        catch { return 0; }
     }
 
     // -----------------------------------------------------------------------
     // Hook
     // -----------------------------------------------------------------------
-
-    /// <summary>
-    /// Resolve the foreground window's owning process name for diagnostics. Returns
-    /// a short, cheap label (PID + exe name) so the debug log can correlate per-app
-    /// behavior. Safe to call from the hook proc; process lookup is bounded.
-    /// </summary>
-    private static string GetForegroundAppLabel()
-    {
-        try
-        {
-            IntPtr hwnd = NativeMethods.GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return "<no-fg>";
-            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0) return "<no-pid>";
-            var proc = Process.GetProcessById((int)pid);
-            return $"{proc.ProcessName}({pid})";
-        }
-        catch
-        {
-            return "<unknown>";
-        }
-    }
 
     private IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam)
     {
@@ -273,12 +279,16 @@ internal sealed class ScrollEngine : IDisposable
 
                 if (info.dwExtraInfo != NativeMethods.InjectedMarker)
                 {
-                    string procName = GetForegroundProcessName();
+                    // Resolve the foreground process ONCE per notch (was twice — a hook-
+                    // latency hazard near LowLevelHooksTimeout). procName drives profile
+                    // matching; label carries the pid for the debug log.
+                    GetForegroundApp(out string procName, out string appLabel);
                     var profile = FindMatchingProfile(procName);
                     if (profile != null && profile.Enabled)
                     {
                         if (profile.DisableSmoothing)
                         {
+                            DebugLog.Log($"PASS   delta app={appLabel} (profile: {profile.ProcessName})");
                             return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
                         }
                         ApplyProfileOverrides(profile);
@@ -290,9 +300,8 @@ internal sealed class ScrollEngine : IDisposable
 
                     int delta = (short)(info.mouseData >> 16);
                     var axis = (msg == NativeMethods.WmMouseWheel) ? Axis.Vertical : Axis.Horizontal;
-                    string app = GetForegroundAppLabel();
-                    _queue.Enqueue(new WheelInput(axis, delta, app));
-                    DebugLog.Log($"NOTCH  axis={axis} delta={delta} app={app}");
+                    _queue.Enqueue(new WheelInput(axis, delta, appLabel));
+                    DebugLog.Log($"NOTCH  axis={axis} delta={delta} app={appLabel}{(profile != null ? " [profile:" + profile.ProcessName + "]" : "")}");
                     _wakeSignal.Set();
                     return new IntPtr(1);
                 }
@@ -322,6 +331,11 @@ internal sealed class ScrollEngine : IDisposable
         // the per-app emission cadence — coarse Win32 renderers get a longer interval.
         string curApp = "";
 
+        // Active foreground PID. The loop polls this every frame and zeroes velocity
+        // when it changes, so leftover momentum from app A can't bleed into app B
+        // (especially a DisableSmoothing app, which must receive ONLY raw wheel events).
+        uint activePid = 0;
+
         while (_animRunning)
         {
             long nowTicks = Stopwatch.GetTimestamp();
@@ -332,6 +346,23 @@ internal sealed class ScrollEngine : IDisposable
             // the accumulator; anything beyond ~50ms is treated as 50ms.
             if (dtMs > 50.0) dtMs = 50.0;
             if (dtMs <= 0.0) dtMs = 1.0;
+
+            // Detect foreground changes WITHOUT a notch: poll the foreground PID each
+            // frame. If it changed since the last notch (and there's residual velocity),
+            // zero velocity so the previous app's coast can't leak into the new one.
+            // This is what makes switching to a DisableSmoothing app clean — no injected
+            // micro-scrolls reach it after the user stops scrolling app A.
+            uint fgPid = GetForegroundPid();
+            if (fgPid != 0 && fgPid != activePid)
+            {
+                if (velV != 0.0 || velH != 0.0)
+                {
+                    velV = 0.0; velH = 0.0;
+                    accV = 0.0; accH = 0.0;
+                    DebugLog.Log($"SWITCH fg pid {activePid}->{fgPid}: velocity cleared (no cross-app bleed)");
+                }
+                activePid = fgPid;
+            }
 
             double frictionPerMs;
             double timeConstantMs;
