@@ -131,6 +131,9 @@ internal sealed class ScrollEngine : IDisposable
         // Wake the animation thread immediately if it's blocked on the idle wait,
         // so it notices _animRunning == false without waiting for the 1s timeout.
         _wakeSignal.Set();
+        // Wait for the animator to actually exit before Dispose touches _wakeSignal,
+        // otherwise the thread can call WaitOne() on an already-disposed AutoResetEvent.
+        _animThread?.Join(500);
         IsRunning = false;
 
         // Restore the default timer resolution so we're not keeping the whole system
@@ -142,56 +145,143 @@ internal sealed class ScrollEngine : IDisposable
         }
     }
 
+    private Config _currentConfig = new();
+
     /// <summary>Push live-tunable settings from the config without restarting the hook.</summary>
     public void ApplySettings(Config config)
     {
         lock (_settingsLock)
         {
-            // Map the user-facing "duration" onto a friction time constant.
-            // Velocity decays as v(t) = v0 * exp(-t/T), so a larger duration means
-            // a gentler friction and a longer glide.
-            _timeConstantMs = Math.Max(40.0, config.SmoothnessDurationMs);
-            _frictionPerMs = Math.Exp(-1.0 / _timeConstantMs);
-            _speedFactor = Math.Clamp(config.SpeedFactor, 0.25, 5.0);
-            // Velocity ceiling in delta/ms: MaxVelocity is in "notches' worth" units,
-            // so multiply by the per-notch impulse magnitude (delta/T * speedFactor).
-            // e.g. default MaxVel=3, T=100, speed=1.5 -> ceiling 3 * (120/100 * 1.5) = 5.4.
-            // Clamped to a sane upper bound so aggressive menu tuning (T=60, speed=3,
-            // maxVel=8) can't push velocity so high that one emit interval accumulates
-            // multiple notches. The per-emit delta cap is a second line of defense.
-            double perNotch = (NativeMethods.WheelDelta / _timeConstantMs) * _speedFactor;
-            double rawCeiling = Math.Max(perNotch, config.MaxVelocity * perNotch);
-            _maxVel = Math.Min(rawCeiling, 15.0); // 15 delta/ms = at most ~1 notch per 8ms emit
-            _microSize = Math.Max(1, NativeMethods.WheelDelta / config.Precision);
-            _invert = config.InvertDirection;
+            _currentConfig = config;
+            ResetGlobalSettingsLocked();
         }
+    }
+
+    private void ResetGlobalSettings()
+    {
+        lock (_settingsLock)
+        {
+            ResetGlobalSettingsLocked();
+        }
+    }
+
+    private void ResetGlobalSettingsLocked()
+    {
+        ComputeTunables(_currentConfig.SmoothnessDurationMs, _currentConfig.SpeedFactor,
+            _currentConfig.MaxVelocity, _currentConfig.Precision, _currentConfig.InvertDirection);
+    }
+
+    private void ApplyProfileOverrides(AppProfile p)
+    {
+        lock (_settingsLock)
+        {
+            int duration = p.OverrideDuration ? p.DurationMs : _currentConfig.SmoothnessDurationMs;
+            double speed = p.OverrideSpeed ? p.SpeedFactor : _currentConfig.SpeedFactor;
+            double maxVel = p.OverrideMaxVel ? p.MaxVelocity : _currentConfig.MaxVelocity;
+            int precision = p.OverridePrecision ? p.Precision : _currentConfig.Precision;
+            bool invert = p.OverrideInvert ? p.InvertDirection : _currentConfig.InvertDirection;
+
+            ComputeTunables(duration, speed, maxVel, precision, invert);
+        }
+    }
+
+    private void ComputeTunables(int durationMs, double speedFactor, double maxVelSetting, int precision, bool invert)
+    {
+        _timeConstantMs = Math.Max(40.0, durationMs);
+        _frictionPerMs = Math.Exp(-1.0 / _timeConstantMs);
+        _speedFactor = Math.Clamp(speedFactor, 0.25, 5.0);
+
+        double perNotch = (NativeMethods.WheelDelta / _timeConstantMs) * _speedFactor;
+        double rawCeiling = Math.Max(perNotch, maxVelSetting * perNotch);
+        _maxVel = Math.Min(rawCeiling, 15.0);
+        _microSize = Math.Max(1, NativeMethods.WheelDelta / precision);
+        _invert = invert;
+    }
+
+    private AppProfile? FindMatchingProfile(string procName)
+    {
+        if (string.IsNullOrEmpty(procName)) return null;
+        lock (_settingsLock)
+        {
+            foreach (var p in _currentConfig.Profiles)
+            {
+                if (!p.Enabled) continue;
+                if (p.Match == MatchMode.Equals)
+                {
+                    if (procName.Equals(p.ProcessName, StringComparison.OrdinalIgnoreCase) ||
+                        procName.Equals(p.ProcessName + ".exe", StringComparison.OrdinalIgnoreCase))
+                        return p;
+                }
+                else if (p.Match == MatchMode.Contains)
+                {
+                    if (procName.Contains(p.ProcessName, StringComparison.OrdinalIgnoreCase))
+                        return p;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Resolve the foreground window's owning process in one pass: both the bare
+    /// process name (for profile matching) and a "name(pid)" label (for the debug
+    /// log) from a single GetForegroundWindow + GetWindowThreadProcessId +
+    /// Process.GetProcessById round-trip. Safe to call from the hook proc.
+    /// </summary>
+    private static void GetForegroundApp(out string procName, out string label)
+    {
+        try
+        {
+            IntPtr hwnd = NativeMethods.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) { procName = ""; label = "<no-fg>"; return; }
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == 0) { procName = ""; label = "<no-pid>"; return; }
+            var proc = Process.GetProcessById((int)pid);
+            procName = proc.ProcessName;
+            label = $"{proc.ProcessName}({pid})";
+        }
+        catch
+        {
+            procName = "";
+            label = "<unknown>";
+        }
+    }
+
+    /// <summary>
+    /// Just the foreground window's owning PID — the cheap form the animation loop
+    /// polls every frame to detect app switches. No Process lookup, so this is much
+    /// lighter than GetForegroundApp and safe to call at 200 Hz.
+    /// </summary>
+    private static uint GetForegroundPid()
+    {
+        try
+        {
+            IntPtr hwnd = NativeMethods.GetForegroundWindow();
+            if (hwnd == IntPtr.Zero) return 0;
+            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
+            return pid;
+        }
+        catch { return 0; }
+    }
+
+    /// <summary>
+    /// True if the foreground app's matching profile has DisableSmoothing set — i.e. this
+    /// app must receive ONLY raw wheel events, never our injected micro-scrolls. Polled
+    /// every frame by the animation loop so residual velocity can never leak into such an
+    /// app (the hook already passes its notches through, but leftover momentum from a
+    /// previous app would otherwise keep emitting here).
+    /// </summary>
+    private bool IsForegroundPassthrough()
+    {
+        GetForegroundApp(out string procName, out _);
+        if (procName.Length == 0) return false;
+        var profile = FindMatchingProfile(procName);
+        return profile != null && profile.Enabled && profile.DisableSmoothing;
     }
 
     // -----------------------------------------------------------------------
     // Hook
     // -----------------------------------------------------------------------
-
-    /// <summary>
-    /// Resolve the foreground window's owning process name for diagnostics. Returns
-    /// a short, cheap label (PID + exe name) so the debug log can correlate per-app
-    /// behavior. Safe to call from the hook proc; process lookup is bounded.
-    /// </summary>
-    private static string GetForegroundAppLabel()
-    {
-        try
-        {
-            IntPtr hwnd = NativeMethods.GetForegroundWindow();
-            if (hwnd == IntPtr.Zero) return "<no-fg>";
-            NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
-            if (pid == 0) return "<no-pid>";
-            var proc = Process.GetProcessById((int)pid);
-            return $"{proc.ProcessName}({pid})";
-        }
-        catch
-        {
-            return "<unknown>";
-        }
-    }
 
     private IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam)
     {
@@ -202,24 +292,32 @@ internal sealed class ScrollEngine : IDisposable
             {
                 var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
 
-                // Pass through our own injected micro-scrolls unmodified so we don't
-                // re-intercept them (which would cause an infinite loop).
                 if (info.dwExtraInfo != NativeMethods.InjectedMarker)
                 {
-                    // mouseData: high word = wheel delta (signed).
+                    // Resolve the foreground process ONCE per notch (was two lookups —
+                    // a hook-latency hazard near LowLevelHooksTimeout). procName drives
+                    // profile matching; label carries the pid for the debug log.
+                    GetForegroundApp(out string procName, out string appLabel);
+                    var profile = FindMatchingProfile(procName);
+                    if (profile != null && profile.Enabled)
+                    {
+                        if (profile.DisableSmoothing)
+                        {
+                            DebugLog.Log($"PASS   app={appLabel} (profile: {profile.ProcessName})");
+                            return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
+                        }
+                        ApplyProfileOverrides(profile);
+                    }
+                    else
+                    {
+                        ResetGlobalSettings();
+                    }
+
                     int delta = (short)(info.mouseData >> 16);
                     var axis = (msg == NativeMethods.WmMouseWheel) ? Axis.Vertical : Axis.Horizontal;
-                    string app = GetForegroundAppLabel();
-                    _queue.Enqueue(new WheelInput(axis, delta, app));
-                    DebugLog.Log($"NOTCH  axis={axis} delta={delta} app={app}");
-                    // Wake the animation thread instantly. When idle it's blocked on
-                    // this signal rather than sleeping blind, so the first notch after
-                    // a pause (e.g. right after switching apps/tabs) starts moving with
-                    // no wakeup latency.
+                    _queue.Enqueue(new WheelInput(axis, delta, appLabel));
+                    DebugLog.Log($"NOTCH  axis={axis} delta={delta} app={appLabel}{(profile != null ? " [profile:" + profile.ProcessName + "]" : "")}");
                     _wakeSignal.Set();
-
-                    // Returning a non-zero value (without calling CallNextHookEx) tells
-                    // the OS to drop the default behavior — i.e. suppress the notch jump.
                     return new IntPtr(1);
                 }
             }
@@ -248,6 +346,11 @@ internal sealed class ScrollEngine : IDisposable
         // the per-app emission cadence — coarse Win32 renderers get a longer interval.
         string curApp = "";
 
+        // Active foreground PID. The loop polls this every frame and zeroes velocity
+        // when it changes, so leftover momentum from app A can't bleed into app B
+        // (especially a DisableSmoothing app, which must receive ONLY raw wheel events).
+        uint activePid = 0;
+
         while (_animRunning)
         {
             long nowTicks = Stopwatch.GetTimestamp();
@@ -258,6 +361,35 @@ internal sealed class ScrollEngine : IDisposable
             // the accumulator; anything beyond ~50ms is treated as 50ms.
             if (dtMs > 50.0) dtMs = 50.0;
             if (dtMs <= 0.0) dtMs = 1.0;
+
+            // Detect foreground changes WITHOUT a notch: poll the foreground PID each
+            // frame. If it changed since the last notch (and there's residual velocity),
+            // zero velocity so the previous app's coast can't leak into the new one.
+            // This is what makes switching to a DisableSmoothing app clean — no injected
+            // micro-scrolls reach it after the user stops scrolling app A.
+            uint fgPid = GetForegroundPid();
+            if (fgPid != 0 && fgPid != activePid)
+            {
+                if (velV != 0.0 || velH != 0.0)
+                {
+                    velV = 0.0; velH = 0.0;
+                    accV = 0.0; accH = 0.0;
+                    DebugLog.Log($"SWITCH fg pid {activePid}->{fgPid}: velocity cleared (no cross-app bleed)");
+                }
+                activePid = fgPid;
+            }
+
+            // Passthrough guard: if the foreground app's profile is DisableSmoothing, snap
+            // velocity to zero EVERY frame. This is the bulletproof fix for the "passthrough
+            // app still feels slightly smooth" bug — the hook already lets its raw notches
+            // through, but without this guard any residual velocity (from a queued notch
+            // that arrived mid-PID-change, or a profile-edit race) would still emit injected
+            // micro-scrolls into it. With velocity pinned at 0, StepAxis emits nothing.
+            if ((velV != 0.0 || velH != 0.0) && IsForegroundPassthrough())
+            {
+                velV = 0.0; velH = 0.0;
+                accV = 0.0; accH = 0.0;
+            }
 
             double frictionPerMs;
             double timeConstantMs;

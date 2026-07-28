@@ -16,23 +16,22 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.IO;
 
 namespace SmoothWheel;
 
 /// <summary>
-/// Diagnostic logger for the scrolling engine. The hot path (hook proc, animation
-/// thread) only does a lock-free enqueue into a bounded queue — it must NOT touch
-/// disk, allocate strings, or otherwise perturb the exact timing we're trying to
-/// measure. A dedicated background thread drains the queue and writes to a file.
-///
-/// Output: %LocalAppData%\SmoothWheel\debug.log
-/// Toggle at runtime via the tray menu; off by default.
+/// Diagnostic logger for the scrolling engine & UI events.
 /// </summary>
 internal static class DebugLog
 {
     private static readonly string LogPath = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SmoothWheel", "debug.log");
+
+    private static readonly string UiLogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SmoothWheel", "ui_events.log");
 
     private static readonly ConcurrentQueue<string> _queue = new();
     private static readonly SemaphoreSlim _signal = new(0);
@@ -46,7 +45,6 @@ internal static class DebugLog
         if (_running) return;
         _running = true;
         Directory.CreateDirectory(Path.GetDirectoryName(LogPath)!);
-        // Truncate on each start so each session is self-contained.
         File.WriteAllText(LogPath, $"=== SmoothWheel debug session {DateTime.Now:yyyy-MM-dd HH:mm:ss} ==={Environment.NewLine}");
         _drainThread = new Thread(DrainLoop)
         {
@@ -62,10 +60,9 @@ internal static class DebugLog
         if (!_running) return;
         Enabled = false;
         _running = false;
-        _signal.Release(); // wake the drainer so it exits
+        _signal.Release();
     }
 
-    /// <summary>Enqueue a message. Cheap: only a queue append on the hot path.</summary>
     public static void Log(string message)
     {
         if (!Enabled) return;
@@ -75,28 +72,38 @@ internal static class DebugLog
         _signal.Release();
     }
 
+    public static void AlwaysLog(string message)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(UiLogPath)!);
+            using var fs = new FileStream(UiLogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite);
+            using var sw = new StreamWriter(fs);
+            sw.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}");
+        }
+        catch { }
+    }
+
     private static void DrainLoop()
     {
         while (_running)
         {
             _signal.Wait(1000);
-            // Drain in batches to reduce the number of file writes.
             var sb = new System.Text.StringBuilder(4096);
             int count = 0;
             while (_queue.TryDequeue(out var msg))
             {
                 sb.AppendLine(msg);
                 count++;
-                if (count > 2000) break; // cap per drain to avoid unbounded growth
+                if (count > 2000) break;
             }
             if (count > 0)
             {
                 try { File.AppendAllText(LogPath, sb.ToString()); }
-                catch { /* best effort */ }
+                catch { }
             }
         }
 
-        // Final flush of anything queued during shutdown.
         var tail = new System.Text.StringBuilder();
         while (_queue.TryDequeue(out var msg)) tail.AppendLine(msg);
         if (tail.Length > 0)
@@ -106,4 +113,5 @@ internal static class DebugLog
     }
 
     public static string GetLogPath() => LogPath;
+    public static string GetUiLogPath() => UiLogPath;
 }

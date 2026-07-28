@@ -32,6 +32,7 @@ internal sealed class TrayApp : IDisposable
     private readonly ToolStripMenuItem _enableItem;
     private readonly ToolStripMenuItem _invertItem;
     private readonly ToolStripMenuItem _autostartItem;
+    private PerAppProfilesForm? _perAppDialog;
 
     public TrayApp(Config config)
     {
@@ -39,12 +40,15 @@ internal sealed class TrayApp : IDisposable
 
         _tray = new NotifyIcon
         {
-            Icon = BuildIcon(),
+            Icon = BuildIcon(_config.Enabled),
             Visible = true,
             Text = "SmoothWheel"
         };
 
-        _menu = new ContextMenuStrip();
+        _menu = new ContextMenuStrip
+        {
+            Renderer = new DarkMenuRenderer()
+        };
 
         _enableItem = new ToolStripMenuItem("Enable smooth scrolling", null, OnToggleEnable);
         _menu.Items.Add(_enableItem);
@@ -83,16 +87,14 @@ internal sealed class TrayApp : IDisposable
         }
         _menu.Items.Add(maxVel);
 
+        var perAppItem = new ToolStripMenuItem("Custom Profiles...", null, OnOpenPerAppRules);
+        _menu.Items.Add(perAppItem);
+
         _invertItem = new ToolStripMenuItem("Invert direction", null, OnToggleInvert);
         _menu.Items.Add(_invertItem);
 
         _autostartItem = new ToolStripMenuItem("Start with Windows", null, OnToggleAutostart);
         _menu.Items.Add(_autostartItem);
-
-        var debugItem = new ToolStripMenuItem("Debug logging (writes debug.log)", null, OnToggleDebug);
-        _menu.Items.Add(debugItem);
-        var openLogItem = new ToolStripMenuItem("Open debug.log folder", null, (_, _) => OpenLogFolder());
-        _menu.Items.Add(openLogItem);
 
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add("Exit", null, (_, _) => Exit());
@@ -131,6 +133,23 @@ internal sealed class TrayApp : IDisposable
         catch { /* best-effort */ }
         _config.Save();
         UpdateChecks();
+    }
+
+    private void OnOpenPerAppRules(object? s, EventArgs e)
+    {
+        DebugLog.AlwaysLog("Tray menu clicked: Per-app rules.");
+        if (_perAppDialog != null)
+        {
+            DebugLog.AlwaysLog("Per-app dialog already open, activating.");
+            _perAppDialog.Activate();
+            return;
+        }
+        _perAppDialog = new PerAppProfilesForm(_config);
+        var res = _perAppDialog.ShowDialog();
+        DebugLog.AlwaysLog($"Per-app dialog closed with result: {res}.");
+        _perAppDialog.Dispose();
+        _perAppDialog = null;
+        _engine.ApplySettings(_config);
     }
 
     private void OnToggleDebug(object? s, EventArgs e)
@@ -221,7 +240,6 @@ internal sealed class TrayApp : IDisposable
         // Start-with-Windows reflects registry truth, not just the config flag.
         try { _autostartItem.Checked = Autostart.IsEnabled(); }
         catch { _autostartItem.Checked = _config.StartWithWindows; }
-        ((ToolStripMenuItem)_menu.Items[7]).Checked = DebugLog.Enabled;
 
         // Refresh radio-item checks for duration / precision / speed / maxVel submenus.
         foreach (ToolStripMenuItem sub in ((ToolStripMenuItem)_menu.Items[1]).DropDownItems)
@@ -237,6 +255,8 @@ internal sealed class TrayApp : IDisposable
     private void UpdateTooltip()
     {
         _tray.Text = "SmoothWheel — " + (_config.Enabled ? "Enabled" : "Disabled");
+        // Refresh the icon so its color reflects the enabled/disabled state.
+        _tray.Icon = BuildIcon(_config.Enabled);
     }
 
     private static int ParseLeadingInt(string? s)
@@ -267,21 +287,37 @@ internal sealed class TrayApp : IDisposable
         return item;
     }
 
-    /// <summary>Generate a simple distinct icon at runtime so no .ico asset is required.</summary>
-    private static Icon BuildIcon()
+    /// <summary>
+    /// Generate the tray icon at runtime so no .ico asset is required. Dark-themed to
+    /// match the dialogs: a dark disc with a thin accent border and a bright accent
+    /// scroll-arrow, which reads on both light and dark taskbars. When smoothing is
+    /// disabled (enabled=false) the icon is desaturated/greyed to signal the state.
+    /// </summary>
+    public static Icon BuildIcon(bool enabled = true)
     {
         using var bmp = new Bitmap(32, 32);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         g.Clear(Color.Transparent);
-        using var bg = new SolidBrush(Color.FromArgb(225, 70, 40));
-        g.FillEllipse(bg, 2, 2, 28, 28);
-        // Two "scroll arrows" to suggest wheel motion.
-        var arrow = new Pen(Color.White, 2.5f) { StartCap = System.Drawing.Drawing2D.LineCap.Round,
-                                                 EndCap = System.Drawing.Drawing2D.LineCap.Triangle };
-        g.DrawLine(arrow, 16, 7, 16, 25);
-        g.DrawLine(arrow, 10, 12, 16, 6);
-        g.DrawLine(arrow, 22, 12, 16, 6);
+
+        // Disc: dark fill, accent outline (grey when disabled).
+        using (var fill = new SolidBrush(enabled ? Color.FromArgb(0x2A, 0x2A, 0x2A) : Color.FromArgb(0x44, 0x44, 0x44)))
+            g.FillEllipse(fill, 2, 2, 28, 28);
+        var accent = enabled ? Color.FromArgb(0xE1, 0x46, 0x28) : Color.FromArgb(0x88, 0x88, 0x88);
+        using var ring = new Pen(accent, 2f);
+        g.DrawEllipse(ring, 3, 3, 26, 26);
+
+        // Scroll arrow in the accent color — bright enough to read on dark taskbars,
+        // and visible on light taskbars too because it sits inside the dark disc.
+        using var arrow = new Pen(accent, 2.8f)
+        {
+            StartCap = System.Drawing.Drawing2D.LineCap.Round,
+            EndCap = System.Drawing.Drawing2D.LineCap.Triangle,
+        };
+        g.DrawLine(arrow, 16, 8, 16, 24);
+        g.DrawLine(arrow, 10, 13, 16, 7);
+        g.DrawLine(arrow, 22, 13, 16, 7);
+
         var hIcon = bmp.GetHicon();
         return Icon.FromHandle(hIcon);
     }

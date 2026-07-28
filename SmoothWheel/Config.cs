@@ -19,6 +19,88 @@ using System.Text.Json.Serialization;
 
 namespace SmoothWheel;
 
+public enum MatchMode
+{
+    Equals,
+    Contains
+}
+
+public sealed class AppProfile
+{
+    public string ProcessName { get; set; } = "";
+    public MatchMode Match { get; set; } = MatchMode.Equals;
+    public bool Enabled { get; set; } = true;
+    public bool DisableSmoothing { get; set; } = true;
+
+    // Overrides
+    public bool OverrideDuration { get; set; }
+    public int DurationMs { get; set; } = 100;
+
+    public bool OverrideSpeed { get; set; }
+    public double SpeedFactor { get; set; } = 1.5;
+
+    public bool OverrideMaxVel { get; set; }
+    public double MaxVelocity { get; set; } = 3.0;
+
+    public bool OverridePrecision { get; set; }
+    public int Precision { get; set; } = 12;
+
+    public bool OverrideInvert { get; set; }
+    public bool InvertDirection { get; set; } = true;
+
+    public AppProfile Clone()
+    {
+        return new AppProfile
+        {
+            ProcessName = ProcessName,
+            Match = Match,
+            Enabled = Enabled,
+            DisableSmoothing = DisableSmoothing,
+            OverrideDuration = OverrideDuration,
+            DurationMs = DurationMs,
+            OverrideSpeed = OverrideSpeed,
+            SpeedFactor = SpeedFactor,
+            OverrideMaxVel = OverrideMaxVel,
+            MaxVelocity = MaxVelocity,
+            OverridePrecision = OverridePrecision,
+            Precision = Precision,
+            OverrideInvert = OverrideInvert,
+            InvertDirection = InvertDirection
+        };
+    }
+
+    public string GetBehaviorSummary()
+    {
+        if (DisableSmoothing) return "Disable";
+        return "Custom tuning";
+    }
+
+    /// <summary>
+    /// Clamp overridden values into the same bounds as global settings, and normalize
+    /// the process name so a pasted full path or "foo.exe" becomes "foo" — the form
+    /// the matcher uses. Prevents hand-edited extreme values from breaking scrolling.
+    /// </summary>
+    public void Clamp()
+    {
+        ProcessName = NormalizeProcessName(ProcessName);
+        DurationMs = Math.Clamp(DurationMs, 40, 1000);
+        Precision = Math.Clamp(Precision, 2, 64);
+        SpeedFactor = Math.Clamp(SpeedFactor, 0.25, 5.0);
+    }
+
+    /// <summary>
+    /// Reduce whatever was typed/pasted into the bare process name we match against:
+    /// "C:\Program Files\Adobe\AfterFX.exe" or "AfterFX.exe" → "AfterFX". Empty stays
+    /// empty so required-field validation still fires.
+    /// </summary>
+    public static string NormalizeProcessName(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return "";
+        string name = Path.GetFileNameWithoutExtension(raw.Trim());
+        return name ?? "";
+    }
+}
+
 /// <summary>
 /// Persisted user settings. Stored as JSON in
 /// <c>%AppData%\SmoothWheel\config.json</c> so they survive restarts.
@@ -26,6 +108,7 @@ namespace SmoothWheel;
 public sealed class Config
 {
     public bool Enabled { get; set; } = true;
+    public List<AppProfile> Profiles { get; set; } = new();
 
     /// <summary>Time constant of the inertial glide, in milliseconds. Smaller = snappier stop; larger = lazier coast.</summary>
     public int SmoothnessDurationMs { get; set; } = 100;
@@ -84,7 +167,15 @@ public sealed class Config
                 var cfg = JsonSerializer.Deserialize<Config>(json, JsonOptions);
                 if (cfg != null)
                 {
+                    // Snapshot profile names BEFORE clamping so we can detect whether
+                    // normalization fixed anything (e.g. a full path saved by an older
+                    // build). Only re-save if it did, to avoid needless writes.
+                    var before = cfg.Profiles.Select(p => p.ProcessName).ToList();
                     cfg.Clamp();
+                    bool changed = cfg.Profiles
+                        .Zip(before)
+                        .Any(pair => !string.Equals(pair.First.ProcessName, pair.Second, StringComparison.Ordinal));
+                    if (changed) cfg.Save();
                     return cfg;
                 }
             }
@@ -117,5 +208,7 @@ public sealed class Config
     {
         SmoothnessDurationMs = Math.Clamp(SmoothnessDurationMs, 40, 1000);
         Precision = Math.Clamp(Precision, 2, 64);
+        // Clamp each profile's overrides + normalize its process name.
+        foreach (var p in Profiles ?? new()) p.Clamp();
     }
 }
