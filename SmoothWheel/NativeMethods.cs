@@ -1,19 +1,3 @@
-// SmoothWheel — smooth, trackpad-style scrolling for Windows mouse wheels.
-// Copyright (C) 2026 ibrahim-shoil
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation, either version 3 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License
-// along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
 using System.Runtime.InteropServices;
 
 namespace SmoothWheel;
@@ -91,9 +75,9 @@ internal static class NativeMethods
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern int GetWindowTextLength(IntPtr hWnd);
 
-    // EnumWindows walks all top-level windows; used by the per-app "Pick running app"
-    // picker to list apps the user actually has open (filtering to visible, titled
-    // windows) rather than every background service process.
+    // EnumWindows is the Win32 way to walk all top-level windows; used by the
+    // "Pick running app" picker to list apps the user actually has open (filtering
+    // to visible, non-tool windows) rather than every background service process.
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll", SetLastError = true)]
@@ -108,9 +92,9 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool IsIconic(IntPtr hWnd);
 
-    // PROCESS_QUERY_LIMITED_INFORMATION (0x1000) lets a non-elevated app read the full
-    // image path of processes it doesn't own (incl. elevated ones), so the picker works
-    // even for Adobe/UWP apps running at a higher integrity level.
+    // PROCESS_QUERY_LIMITED_INFORMATION (0x1000) — lets a non-elevated app read the
+    // full image path of processes it doesn't own (incl. elevated ones), which is
+    // what makes the picker work even for Adobe/UWP apps running at a higher IL.
     public const uint ProcessQueryLimitedInformation = 0x1000;
 
     [DllImport("kernel32.dll", SetLastError = true)]

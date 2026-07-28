@@ -264,6 +264,21 @@ internal sealed class ScrollEngine : IDisposable
         catch { return 0; }
     }
 
+    /// <summary>
+    /// True if the foreground app's matching profile has DisableSmoothing set — i.e. this
+    /// app must receive ONLY raw wheel events, never our injected micro-scrolls. Polled
+    /// every frame by the animation loop so residual velocity can never leak into such an
+    /// app (the hook already passes its notches through, but leftover momentum from a
+    /// previous app would otherwise keep emitting here).
+    /// </summary>
+    private bool IsForegroundPassthrough()
+    {
+        GetForegroundApp(out string procName, out _);
+        if (procName.Length == 0) return false;
+        var profile = FindMatchingProfile(procName);
+        return profile != null && profile.Enabled && profile.DisableSmoothing;
+    }
+
     // -----------------------------------------------------------------------
     // Hook
     // -----------------------------------------------------------------------
@@ -279,16 +294,16 @@ internal sealed class ScrollEngine : IDisposable
 
                 if (info.dwExtraInfo != NativeMethods.InjectedMarker)
                 {
-                    // Resolve the foreground process ONCE per notch (was twice — a hook-
-                    // latency hazard near LowLevelHooksTimeout). procName drives profile
-                    // matching; label carries the pid for the debug log.
+                    // Resolve the foreground process ONCE per notch (was two lookups —
+                    // a hook-latency hazard near LowLevelHooksTimeout). procName drives
+                    // profile matching; label carries the pid for the debug log.
                     GetForegroundApp(out string procName, out string appLabel);
                     var profile = FindMatchingProfile(procName);
                     if (profile != null && profile.Enabled)
                     {
                         if (profile.DisableSmoothing)
                         {
-                            DebugLog.Log($"PASS   delta app={appLabel} (profile: {profile.ProcessName})");
+                            DebugLog.Log($"PASS   app={appLabel} (profile: {profile.ProcessName})");
                             return NativeMethods.CallNextHookEx(_hookHandle, code, wParam, lParam);
                         }
                         ApplyProfileOverrides(profile);
@@ -362,6 +377,18 @@ internal sealed class ScrollEngine : IDisposable
                     DebugLog.Log($"SWITCH fg pid {activePid}->{fgPid}: velocity cleared (no cross-app bleed)");
                 }
                 activePid = fgPid;
+            }
+
+            // Passthrough guard: if the foreground app's profile is DisableSmoothing, snap
+            // velocity to zero EVERY frame. This is the bulletproof fix for the "passthrough
+            // app still feels slightly smooth" bug — the hook already lets its raw notches
+            // through, but without this guard any residual velocity (from a queued notch
+            // that arrived mid-PID-change, or a profile-edit race) would still emit injected
+            // micro-scrolls into it. With velocity pinned at 0, StepAxis emits nothing.
+            if ((velV != 0.0 || velH != 0.0) && IsForegroundPassthrough())
+            {
+                velV = 0.0; velH = 0.0;
+                accV = 0.0; accH = 0.0;
             }
 
             double frictionPerMs;

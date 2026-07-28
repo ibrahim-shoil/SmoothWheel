@@ -32,6 +32,7 @@ internal sealed class TrayApp : IDisposable
     private readonly ToolStripMenuItem _enableItem;
     private readonly ToolStripMenuItem _invertItem;
     private readonly ToolStripMenuItem _autostartItem;
+    private PerAppProfilesForm? _perAppDialog;
 
     public TrayApp(Config config)
     {
@@ -136,17 +137,37 @@ internal sealed class TrayApp : IDisposable
 
     private void OnOpenPerAppRules(object? s, EventArgs e)
     {
-        // Edit a deep-cloned working copy so Cancel genuinely discards (the prior
-        // implementation auto-saved on every Add/Edit/Delete). Only commit + persist
-        // + push to the engine when the user clicks OK.
-        var working = new System.ComponentModel.BindingList<AppProfile>(
-            _config.Profiles.Select(p => p.Clone()).ToList());
-
-        if (!RuleEditor.ManageProfiles(working)) return;
-
-        _config.Profiles = working.ToList();
-        _config.Save();
+        DebugLog.AlwaysLog("Tray menu clicked: Per-app rules.");
+        if (_perAppDialog != null)
+        {
+            DebugLog.AlwaysLog("Per-app dialog already open, activating.");
+            _perAppDialog.Activate();
+            return;
+        }
+        _perAppDialog = new PerAppProfilesForm(_config);
+        var res = _perAppDialog.ShowDialog();
+        DebugLog.AlwaysLog($"Per-app dialog closed with result: {res}.");
+        _perAppDialog.Dispose();
+        _perAppDialog = null;
         _engine.ApplySettings(_config);
+    }
+
+    private void OnToggleDebug(object? s, EventArgs e)
+    {
+        if (DebugLog.Enabled) DebugLog.Stop();
+        else DebugLog.Start();
+        UpdateChecks();
+    }
+
+    private static void OpenLogFolder()
+    {
+        try
+        {
+            string dir = Path.GetDirectoryName(DebugLog.GetLogPath()) ?? "";
+            if (Directory.Exists(dir))
+                System.Diagnostics.Process.Start("explorer.exe", $"\"{dir}\"");
+        }
+        catch { /* best-effort */ }
     }
 
     private void OnHotkey() => ToggleEnable();
@@ -280,16 +301,15 @@ internal sealed class TrayApp : IDisposable
         g.Clear(Color.Transparent);
 
         // Disc: dark fill, accent outline (grey when disabled).
-        var fill = new SolidBrush(enabled ? Color.FromArgb(0x2A, 0x2A, 0x2A) : Color.FromArgb(0x44, 0x44, 0x44));
-        g.FillEllipse(fill, 2, 2, 28, 28);
-        fill.Dispose();
+        using (var fill = new SolidBrush(enabled ? Color.FromArgb(0x2A, 0x2A, 0x2A) : Color.FromArgb(0x44, 0x44, 0x44)))
+            g.FillEllipse(fill, 2, 2, 28, 28);
         var accent = enabled ? Color.FromArgb(0xE1, 0x46, 0x28) : Color.FromArgb(0x88, 0x88, 0x88);
         using var ring = new Pen(accent, 2f);
         g.DrawEllipse(ring, 3, 3, 26, 26);
 
         // Scroll arrow in the accent color — bright enough to read on dark taskbars,
         // and visible on light taskbars too because it sits inside the dark disc.
-        var arrow = new Pen(accent, 2.8f)
+        using var arrow = new Pen(accent, 2.8f)
         {
             StartCap = System.Drawing.Drawing2D.LineCap.Round,
             EndCap = System.Drawing.Drawing2D.LineCap.Triangle,
@@ -297,7 +317,6 @@ internal sealed class TrayApp : IDisposable
         g.DrawLine(arrow, 16, 8, 16, 24);
         g.DrawLine(arrow, 10, 13, 16, 7);
         g.DrawLine(arrow, 22, 13, 16, 7);
-        arrow.Dispose();
 
         var hIcon = bmp.GetHicon();
         return Icon.FromHandle(hIcon);
